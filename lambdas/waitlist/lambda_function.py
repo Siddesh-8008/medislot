@@ -14,6 +14,10 @@ Event-driven (SQS queue fed by an EventBridge rule; partial batch failures, DLQ 
     SlotSeatFreed   -> issue ONE hold offer for that seat to the first ACTIVE patient on that doctor's day
     SlotCancelled   -> withdraw offers on that slot (patient goes back to the front of the line);
                        reason "blackout" closes the whole day's waitlist
+    DoctorDayBlackedOut -> the doctor added a blackout date: every waiting patient on that doctor's day is removed
+                       from the waitlist (live offers withdrawn) and gets a WaitlistClosed notification, once
+Short notice: a seat that frees up less than `min-notice-minutes` (SSM, default 60 = 1 hour) before its start is
+NOT offered to the waitlist (nobody is notified); it simply goes back to normal booking.
 Scheduled (EventBridge Scheduler, every minute):
     {"action": "sweep"} -> expire LIVE offers past expires_at and pass the seat to the next patient in line;
                            resolve offers stuck in ACCEPTING (the accepting Lambda died) from RDS
@@ -30,7 +34,8 @@ Exclusivity - why there is never more than one live offer for one freed seat:
       between) or, with nobody left in line, held_count - 1.
 
 Limits: at most `max-active` (SSM, default 5) live waitlist entries per account, enforced with an optimistic-
-concurrency summary item per patient. Hold length: `hold-minutes` (SSM, default 15).
+concurrency summary item per patient. Hold length: `hold-minutes` (SSM, default 15). Short-notice cut-off:
+`min-notice-minutes` (SSM, default 60).
 Metrics (namespace MediSlot): WaitlistJoins, WaitlistPromotions (a waiting patient got an offer), OffersExpired,
 OffersDeclined, OffersVoided, OffersOverdue (sweeper lag, alarmed), WaitlistLeaves.
 """
@@ -60,10 +65,11 @@ events = boto3.client("events", config=boto3.session.Config(connect_timeout=2, r
 UTC = timezone.utc
 ACTIVE, OFFERED = "ACTIVE", "OFFERED"
 LIVE_ENTRY = (ACTIVE, OFFERED)
-DEFAULTS = {"hold_minutes": 15, "max_active": 5, "max_per_doctor_day": 1}
-RANGES = {"hold_minutes": (2, 120), "max_active": (1, 20), "max_per_doctor_day": (1, 100)}
+DEFAULTS = {"hold_minutes": 15, "max_active": 5, "max_per_doctor_day": 1, "min_notice_minutes": 60}
+RANGES = {"hold_minutes": (2, 120), "max_active": (1, 20), "max_per_doctor_day": (1, 100), "min_notice_minutes": (0, 1440)}
 MIN_LEAD = timedelta(minutes=5)        # an offer always ends at least 5 minutes before the slot starts
 MIN_HOLD = timedelta(minutes=2)        # ... and is never shorter than 2 minutes (otherwise it is not offered)
+DOCTOR_UNAVAILABLE = "DOCTOR_UNAVAILABLE"   # closed_reason on entries closed by a blackout date
 HORIZON_DAYS = 45                      # the slot materialiser's window
 SWEEP_LIMIT = 200
 OVERDUE_AFTER = 300                    # seconds past expiry before an offer counts as "overdue" (sweeper lag)
@@ -160,7 +166,8 @@ def load_settings(cid=None):
             return dict(_settings["value"])
     env = env_name()
     names = {"hold_minutes": f"/medislot/{env}/waitlist/hold-minutes", "max_active": f"/medislot/{env}/waitlist/max-active",
-             "max_per_doctor_day": f"/medislot/{env}/booking/max-per-doctor-per-day"}
+             "max_per_doctor_day": f"/medislot/{env}/booking/max-per-doctor-per-day",
+             "min_notice_minutes": f"/medislot/{env}/waitlist/min-notice-minutes"}
     raw = {}
     try:
         res = ssm.get_parameters(Names=list(names.values()))
@@ -350,8 +357,14 @@ def slot_version_update(slot, held_delta, require_open, now):
     return {"Update": spec}
 
 
-def usable_for_offer(slot, now):
-    return bool(slot) and slot.get("status") == "OPEN" and parse_iso_utc(slot["start_at"]) - now >= MIN_LEAD + MIN_HOLD
+def offer_cutoff(settings):
+    """How long before the start a freed seat must be to still go to the waitlist. Below this (default 1 hour) the
+    waiting patient would have too little time to get there, so nobody is notified and the seat stays bookable."""
+    return max(MIN_LEAD + MIN_HOLD, timedelta(minutes=int((settings or {}).get("min_notice_minutes", DEFAULTS["min_notice_minutes"]))))
+
+
+def usable_for_offer(slot, now, settings=None):
+    return bool(slot) and slot.get("status") == "OPEN" and parse_iso_utc(slot["start_at"]) - now >= offer_cutoff(settings)
 
 
 def issue_offer(slot_id, cid, dedupe=None):
@@ -361,7 +374,12 @@ def issue_offer(slot_id, cid, dedupe=None):
     for attempt in range(1, 7):
         now = utcnow()
         slot = get_slot(slot_id)
-        if not usable_for_offer(slot, now):
+        if slot and slot.get("status") == "OPEN" and not usable_for_offer(slot, now, settings):
+            emit("info", "offer_skipped_short_notice", cid, slotId=slot_id, startAt=slot.get("start_at"),
+                 minNoticeMinutes=int(offer_cutoff(settings).total_seconds() // 60))
+            metric("WaitlistShortNoticeSkips", 1)
+            return {"outcome": "too_close_to_start"}
+        if not usable_for_offer(slot, now, settings):
             return {"outcome": "slot_not_offerable"}
         if free_seats(slot) <= 0:
             return {"outcome": "no_free_seat"}
@@ -410,7 +428,7 @@ def pass_on(offer, terminal, cid, require_expired=False):
                              "ExpressionAttributeNames": {"#st": "status"},
                              "ExpressionAttributeValues": _vals(term=terminal, t=iso_utc(now), oid=offer["offer_id"])}}]
         nxt, nxt_offer = None, None
-        if usable_for_offer(slot, now):
+        if usable_for_offer(slot, now, settings):    # within the short-notice cut-off the seat is released instead
             queue = [e for e in active_queue(int(offer["doctor_id"]), offer["local_date"]) if e["entry_key"] != offer["entry_key"]]
             nxt = queue[0] if queue else None
         if slot and nxt:
@@ -446,18 +464,22 @@ def pass_on(offer, terminal, cid, require_expired=False):
     raise RuntimeError("could not end the offer (contention); try again")
 
 
-def withdraw_offer(offer, cid, entry_status=ACTIVE, offer_status="VOID"):
+def withdraw_offer(offer, cid, entry_status=ACTIVE, offer_status="VOID", closed_reason=None):
     """The slot is gone (doctor cancelled it): the offer is withdrawn and the held seat released. entry_status ACTIVE
     puts the patient back in line with their ORIGINAL joined_at (front of the queue); CLOSED ends the entry."""
     now = utcnow()
+    entry_set, entry_vals = "SET #st = :es", {"es": entry_status, "oid": offer["offer_id"]}
+    if closed_reason:
+        entry_set += ", closed_reason = :cr, ended_at = :t"
+        entry_vals.update(cr=closed_reason, t=iso_utc(now))
     items = [{"Update": {"TableName": offers_table(), "Key": {"offer_id": {"S": offer["offer_id"]}},
                          "UpdateExpression": "SET #st = :void, ended_at = :t", "ConditionExpression": "#st = :live",
                          "ExpressionAttributeNames": {"#st": "status"},
                          "ExpressionAttributeValues": _vals(void=offer_status, t=iso_utc(now), live="LIVE")}},
              {"Update": {"TableName": waitlist_table(), "Key": entry_table_key(offer["waitlist_key"], offer["entry_key"]),
-                         "UpdateExpression": "SET #st = :es REMOVE offer_id, offer_slot_id",
+                         "UpdateExpression": entry_set + " REMOVE offer_id, offer_slot_id",
                          "ConditionExpression": "offer_id = :oid", "ExpressionAttributeNames": {"#st": "status"},
-                         "ExpressionAttributeValues": _vals(es=entry_status, oid=offer["offer_id"])}}]
+                         "ExpressionAttributeValues": _vals(**entry_vals)}}]
     slot = get_slot(offer["slot_id"])
     if slot and int(slot.get("held_count", 0) or 0) > 0:
         items.append({"Update": {"TableName": slots_table(), "Key": slot_table_key(offer["slot_id"]),
@@ -474,12 +496,12 @@ def withdraw_offer(offer, cid, entry_status=ACTIVE, offer_status="VOID"):
     return True
 
 
-def close_entry(entry, cid):
+def close_entry(entry, cid, closed_reason=DOCTOR_UNAVAILABLE):
     try:
         ddb.update_item(TableName=waitlist_table(), Key=entry_table_key(entry["waitlist_key"], entry["entry_key"]),
-                        UpdateExpression="SET #st = :closed, ended_at = :t", ConditionExpression="#st = :active",
+                        UpdateExpression="SET #st = :closed, ended_at = :t, closed_reason = :cr", ConditionExpression="#st = :active",
                         ExpressionAttributeNames={"#st": "status"},
-                        ExpressionAttributeValues=_vals(closed="CLOSED", t=iso_utc(utcnow()), active=ACTIVE))
+                        ExpressionAttributeValues=_vals(closed="CLOSED", t=iso_utc(utcnow()), active=ACTIVE, cr=closed_reason))
         return True
     except Exception as exc:  # noqa: BLE001
         if aws_error_code(exc) == "ConditionalCheckFailedException":
@@ -487,24 +509,87 @@ def close_entry(entry, cid):
         raise
 
 
+def closed_event(entry, reason):
+    """WaitlistClosed -> the notifications Lambda tells the patient they are off this day's waitlist. dispatchKey is
+    unique per entry and join, so however many events close the same day the patient is notified once."""
+    tz = zone_of(entry.get("tz"))
+    return ("WaitlistClosed", {
+        "patientId": int(entry["patient_id"]), "dependentId": entry.get("dependent_id"), "doctorId": int(entry["doctor_id"]),
+        "date": str(entry["local_date"]), "waitlistId": entry.get("waitlist_id"), "reason": reason,
+        "dispatchKey": f"WAITLIST_CLOSED#{entry['waitlist_key']}#{entry['entry_key']}#{entry.get('joined_at', '')}",
+        "notify": {"doctorName": entry.get("doctor_name"), "localDate": str(entry["local_date"]), "timezone": str(tz)}})
+
+
+def close_day(doctor_id, day, cid, reason=DOCTOR_UNAVAILABLE):
+    """The doctor is not available on this day (blackout date): every live entry of that day's waitlist ends -
+    a live offer is withdrawn (its held seat released), a waiting entry is CLOSED - and each patient actually removed
+    gets ONE WaitlistClosed notification. Safe to repeat: entries already closed are skipped (conditional writes)."""
+    withdrawn = closed = 0
+    out = []
+    for entry in day_entries(int(doctor_id), str(day)):
+        done = False
+        if entry.get("status") == OFFERED and entry.get("offer_id"):
+            offer = get_offer(entry["offer_id"])
+            if offer and offer.get("status") == "LIVE":
+                done = withdraw_offer(offer, cid, "CLOSED", "CLOSED", closed_reason=reason)
+                withdrawn += done
+            elif not offer or offer.get("status") not in ("ACCEPTING", "ACCEPTED"):
+                done = close_offered_entry(entry, reason)      # stale OFFERED entry: its offer already ended
+                closed += done
+        elif entry.get("status") == ACTIVE:
+            done = close_entry(entry, cid, reason)
+            closed += done
+        if done:
+            out.append(closed_event(entry, reason))
+    if out:
+        metric("WaitlistClosedByBlackout", len(out))
+        publish(out, cid)
+    emit("info", "waitlist_day_closed", cid, doctorId=int(doctor_id), date=str(day), reason=reason,
+         offersWithdrawn=withdrawn, entriesClosed=closed, notified=len(out))
+    return {"outcome": "handled", "withdrawn": withdrawn, "closed": closed, "notified": len(out)}
+
+
+def close_offered_entry(entry, reason):
+    try:
+        ddb.update_item(TableName=waitlist_table(), Key=entry_table_key(entry["waitlist_key"], entry["entry_key"]),
+                        UpdateExpression="SET #st = :closed, ended_at = :t, closed_reason = :cr REMOVE offer_id, offer_slot_id",
+                        ConditionExpression="#st = :offered AND offer_id = :oid", ExpressionAttributeNames={"#st": "status"},
+                        ExpressionAttributeValues=_vals(closed="CLOSED", t=iso_utc(utcnow()), offered=OFFERED,
+                                                        oid=entry["offer_id"], cr=reason))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if aws_error_code(exc) == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def on_day_blacked_out(detail, cid):
+    """DoctorDayBlackedOut (booking Lambda, after a new blackout date's sweep)."""
+    try:
+        doctor_id = int(detail["doctorId"])
+        day = date.fromisoformat(str(detail["date"])).isoformat()
+    except (KeyError, TypeError, ValueError):
+        return {"outcome": "invalid_event"}
+    return close_day(doctor_id, day, cid)
+
+
 def on_slot_cancelled(detail, cid):
     """SlotCancelled: offers on that slot are withdrawn (the patient keeps their place for other seats that day).
-    reason 'blackout' - the doctor is away the whole day - closes every entry of that day's waitlist."""
+    reason 'blackout' - the doctor is away the whole day - closes every entry of that day's waitlist (and notifies)."""
     slot_id = detail.get("slotId")
     slot = get_slot(slot_id) if isinstance(slot_id, str) else None
     if not slot:
         return {"outcome": "slot_unknown"}
-    blackout = str(detail.get("reason") or "").lower() == "blackout"
-    withdrawn = closed = 0
+    if str(detail.get("reason") or "").lower() == "blackout":
+        return close_day(int(slot["doctor_id"]), slot_day(slot), cid)
+    withdrawn = 0
     for entry in day_entries(int(slot["doctor_id"]), slot_day(slot)):
         if entry.get("status") == OFFERED and entry.get("offer_id"):
             offer = get_offer(entry["offer_id"])
-            if offer and offer.get("status") == "LIVE" and (blackout or offer["slot_id"] == slot_id):
-                withdrawn += withdraw_offer(offer, cid, "CLOSED" if blackout else ACTIVE, "CLOSED" if blackout else "VOID")
-        elif entry.get("status") == ACTIVE and blackout:
-            closed += close_entry(entry, cid)
-    emit("info", "waitlist_slot_cancelled", cid, slotId=slot_id, blackout=blackout, offersWithdrawn=withdrawn, entriesClosed=closed)
-    return {"outcome": "handled", "withdrawn": withdrawn, "closed": closed}
+            if offer and offer.get("status") == "LIVE" and offer["slot_id"] == slot_id:
+                withdrawn += withdraw_offer(offer, cid, ACTIVE, "VOID")
+    emit("info", "waitlist_slot_cancelled", cid, slotId=slot_id, blackout=False, offersWithdrawn=withdrawn, entriesClosed=0)
+    return {"outcome": "handled", "withdrawn": withdrawn, "closed": 0}
 
 
 # =========================================================================== stuck ACCEPTING offers
@@ -653,7 +738,7 @@ def join(event, uid, cid):
                                  "This family member already has an appointment with this doctor that day", "ALREADY_BOOKED_THAT_DAY"))
     lo_iso, hi_iso = local_day_bounds(day, day, zone)
     open_future = [s for s in day_slots(doctor_id, lo_iso, hi_iso)
-                   if s.get("status") == "OPEN" and parse_iso_utc(s["start_at"]) - now >= MIN_LEAD + MIN_HOLD]
+                   if s.get("status") == "OPEN" and parse_iso_utc(s["start_at"]) - now >= offer_cutoff(settings)]
     if not open_future:
         return json_out(409, msg(cid, "The doctor has no slots left that day", "NO_SLOTS_THAT_DAY"))
     if sum(free_seats(s) for s in open_future) > 0:
@@ -812,6 +897,8 @@ def handle_queue(event, cid):
                                   dedupe=f"{message.get('id')}:{detail.get('eventId')}")
             elif kind == "SlotCancelled":
                 out = on_slot_cancelled(detail, detail.get("correlationId") or cid)
+            elif kind == "DoctorDayBlackedOut":
+                out = on_day_blacked_out(detail, detail.get("correlationId") or cid)
             else:
                 out = {"outcome": "ignored"}
             emit("info", "waitlist_event_handled", cid, detailType=kind, slotId=detail.get("slotId"), **out)

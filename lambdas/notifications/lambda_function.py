@@ -1,6 +1,6 @@
 """MediSlot notification dispatcher (Milestone 6): EventBridge -> SQS -> this Lambda -> SNS.
 
-The eight notification events (Frozen Rule Set, as implemented here - see NOTIFICATIONS below):
+The notification events (Frozen Rule Set + waitlist removal, as implemented here - see NOTIFICATIONS below):
     AppointmentBooked        booking confirmed (direct booking or an accepted waitlist offer)
     AppointmentCancelled     cancelled by the patient or the doctor, with the refund
     AppointmentRescheduled   moved to a new time by the reschedule saga
@@ -9,6 +9,7 @@ The eight notification events (Frozen Rule Set, as implemented here - see NOTIFI
     AppointmentReminder24h   24 hours before the start (reminder dispatcher)
     AppointmentReminder2h    2 hours before the start (reminder dispatcher)
     AppointmentStatusChanged with status NO_SHOW (doctor marked it, or the no-show sweeper did)
+    WaitlistClosed           the doctor blocked the day (blackout date), so the patient was removed from its waitlist
 
 Exactly-once dispatch (the DynamoDB NotificationLog table):
     dispatch_key = detail.dispatchKey (reminders: REMINDER_24H#<appointmentId>#<startAt>, so firing the reminder
@@ -109,6 +110,18 @@ def offer_expired(d, n):
             "expired, so it went to the next person in line.")
 
 
+def waitlist_closed(d, n):
+    raw = n.get("localDate") or d.get("date") or ""
+    try:
+        x = datetime.strptime(raw, "%Y-%m-%d")
+        day = f"{x:%a} {x.day} {x:%b %Y}"
+    except ValueError:
+        day = raw or "that day"
+    return ("Removed from waitlist: doctor not available",
+            f"{_doctor(n)} is not available on {day}, so you have been removed from the waitlist for that day. "
+            "Please open MediSlot and choose another day or doctor.")
+
+
 def reminder(hours):
     def build(d, n):
         return (f"Reminder: appointment in {hours} hours", f"Reminder: you see {_doctor(n)} on {_when(n)}.{_ref(d)}")
@@ -128,6 +141,7 @@ NOTIFICATIONS = {
     "AppointmentReminder24h": reminder(24),
     "AppointmentReminder2h": reminder(2),
     "AppointmentStatusChanged": no_show,          # the EventBridge rule only forwards status NO_SHOW
+    "WaitlistClosed": waitlist_closed,            # blackout date: removed from that day's waitlist
 }
 
 

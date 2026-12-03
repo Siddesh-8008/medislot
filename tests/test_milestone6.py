@@ -396,7 +396,7 @@ class World6(World):
     def __init__(self, monkeypatch):
         super().__init__(monkeypatch)
         self.settings.update(max_reschedules=2, reschedule_cutoff_hours=6, fault_injection="")
-        self.wl_settings = {"hold_minutes": 15, "max_active": 5, "max_per_doctor_day": 1}
+        self.wl_settings = {"hold_minutes": 15, "max_active": 5, "max_per_doctor_day": 1, "min_notice_minutes": 60}
         self.dynamo, self.sns = Dynamo(), FakeSns()
         self.sfn = Sfn(DEFINITION, lambda resource, payload: booking.handler(payload, None))
         self.pumped = 0
@@ -1154,11 +1154,133 @@ def test_no_offer_when_the_slot_starts_too_soon(w):
     day = start.astimezone(IST).date().isoformat()
     holder = w.patient(9)
     a = book(w, holder, slot)
-    assert join(w, w.p1, w.doc, day)[0] == 201
+    # nothing left that day starts 1+ hour from now, so joining is pointless and refused
+    assert join(w, w.p1, w.doc, day)[1]["code"] == "NO_SLOTS_THAT_DAY"
     w.now = start - timedelta(minutes=6)
     api(booking, "POST", f"/appointments/{a}/cancel", holder, body={})
     w.pump()
     assert w.dynamo.offers() == [] and seats(w, slot) == (0, 0)
+
+
+def test_no_offer_and_no_notification_when_a_seat_frees_up_within_one_hour(w):
+    w.now = datetime.now(UTC).replace(microsecond=0)
+    start = w.now + timedelta(hours=3)
+    slot = w.slot(w.doc, start=start)
+    day = start.astimezone(IST).date().isoformat()
+    holder = w.patient(9)
+    a = book(w, holder, slot)
+    assert join(w, w.p1, w.doc, day)[0] == 201
+    w.now = start - timedelta(minutes=45)                               # cancelled 45 min before the start
+    assert api(booking, "POST", f"/appointments/{a}/cancel", holder, body={})[0] == 200
+    w.pump()
+    assert w.dynamo.offers() == [] and seats(w, slot) == (0, 0)          # the seat is simply bookable again
+    assert not [p for p in w.sns.published if p["attrs"]["patientId"]["StringValue"] == str(w.p1)]
+    assert w.dynamo.entries("ACTIVE")                                    # still waiting for a seat that day
+    assert w.metric_sum("WaitlistShortNoticeSkips") == 1
+
+
+def test_a_seat_freed_two_hours_before_is_still_offered(w):
+    w.now = datetime.now(UTC).replace(microsecond=0)
+    start = w.now + timedelta(hours=6)
+    slot = w.slot(w.doc, start=start)
+    day = start.astimezone(IST).date().isoformat()
+    holder = w.patient(9)
+    a = book(w, holder, slot)
+    assert join(w, w.p1, w.doc, day)[0] == 201
+    w.now = start - timedelta(hours=2)                                  # 2 h before: patient decides
+    api(booking, "POST", f"/appointments/{a}/cancel", holder, body={})
+    w.pump()
+    (o,) = w.dynamo.offers("LIVE")
+    assert o["patient_id"] == str(w.p1) and seats(w, slot) == (0, 1)
+    assert [p["subject"] for p in w.sns.published if p["attrs"]["patientId"]["StringValue"] == str(w.p1)] == ["A seat is held for you"]
+
+
+def test_an_expired_hold_is_not_passed_on_inside_the_cutoff(w):
+    w.now = datetime.now(UTC).replace(microsecond=0)
+    start = w.now + timedelta(hours=6)
+    slot = w.slot(w.doc, start=start)
+    day = start.astimezone(IST).date().isoformat()
+    holder = w.patient(9)
+    a = book(w, holder, slot)
+    join(w, w.p1, w.doc, day)
+    join(w, w.p2, w.doc, day)
+    w.now = start - timedelta(hours=1, minutes=5)
+    api(booking, "POST", f"/appointments/{a}/cancel", holder, body={})
+    w.pump()
+    assert len(w.dynamo.offers("LIVE")) == 1
+    w.now += timedelta(minutes=16)                                       # hold ran out 49 min before the start
+    waitlist.handler({"action": "sweep"}, None)
+    w.pump()
+    assert w.dynamo.offers("LIVE") == [] and seats(w, slot) == (0, 0)    # released for normal booking, not passed on
+    assert not [p for p in w.sns.published if p["attrs"]["patientId"]["StringValue"] == str(w.p2)]
+
+
+def test_cutoff_is_read_from_ssm(w):
+    w.wl_settings["min_notice_minutes"] = 180                            # 3 hours
+    w.now = datetime.now(UTC).replace(microsecond=0)
+    start = w.now + timedelta(hours=5)
+    slot = w.slot(w.doc, start=start)
+    day = start.astimezone(IST).date().isoformat()
+    holder = w.patient(9)
+    a = book(w, holder, slot)
+    join(w, w.p1, w.doc, day)
+    w.now = start - timedelta(hours=2)
+    api(booking, "POST", f"/appointments/{a}/cancel", holder, body={})
+    w.pump()
+    assert w.dynamo.offers() == []
+
+
+def test_blackout_day_removes_and_notifies_every_waiting_patient_once(full_day):
+    w = full_day
+    join(w, w.p1, w.doc, w.day)
+    join(w, w.p2, w.doc, w.day)
+    free_the_seat(w)                                                     # p1 now holds an offer, p2 waits
+    (o,) = w.dynamo.offers("LIVE")
+    assert o["patient_id"] == str(w.p1)
+    w.sns.published.clear()
+    out = booking.handler({"action": "cancelBlackoutDay", "doctorId": w.doc, "date": w.day, "reason": "conference"}, None)
+    assert out["ok"]
+    w.pump()
+    assert w.dynamo.offers("LIVE") == [] and w.dynamo.offers("CLOSED")[0]["offer_id"] == o["offer_id"]
+    entries = w.dynamo.entries()
+    assert {e["status"] for e in entries} == {"CLOSED"} and {e["closed_reason"] for e in entries} == {"DOCTOR_UNAVAILABLE"}
+    assert seats(w, w.full_slot)[1] == 0                                 # the held seat is released
+    removed = sorted(p["attrs"]["patientId"]["StringValue"] for p in w.sns.published
+                     if p["attrs"]["eventType"]["StringValue"] == "WaitlistClosed")
+    assert removed == sorted([str(w.p1), str(w.p2)])
+    msg = next(p for p in w.sns.published if p["attrs"]["eventType"]["StringValue"] == "WaitlistClosed")
+    assert msg["subject"] == "Removed from waitlist: doctor not available" and "Dr. Ravi Kumar is not available" in msg["message"]
+    # the same blackout again (re-run sweep, or a SlotCancelled arriving later) never notifies twice
+    booking.handler({"action": "cancelBlackoutDay", "doctorId": w.doc, "date": w.day, "reason": "conference"}, None)
+    waitlist.on_slot_cancelled({"slotId": w.full_slot, "reason": "blackout"}, "cid")
+    w.pump()
+    assert len([p for p in w.sns.published if p["attrs"]["eventType"]["StringValue"] == "WaitlistClosed"]) == 2
+
+
+def test_blackout_with_every_seat_booked_notifies_the_waitlist(full_day):
+    w = full_day
+    join(w, w.p1, w.doc, w.day)
+    booking.handler({"action": "cancelBlackoutDay", "doctorId": w.doc, "date": w.day, "reason": ""}, None)
+    w.pump()
+    assert w.dynamo.entries("CLOSED") and not w.dynamo.entries("ACTIVE")
+    subjects = {p["attrs"]["patientId"]["StringValue"]: p["subject"] for p in w.sns.published}
+    assert subjects[str(w.p1)] == "Removed from waitlist: doctor not available"
+    assert subjects[str(w.holder)] == "Appointment cancelled"            # the booked patient is told as before
+
+
+def test_a_blackout_on_another_day_leaves_this_waitlist_alone(full_day):
+    w = full_day
+    join(w, w.p1, w.doc, w.day)
+    w.pump()
+    w.sns.published.clear()
+    other = (date_of(w.day) + timedelta(days=1)).isoformat()
+    booking.handler({"action": "cancelBlackoutDay", "doctorId": w.doc, "date": other, "reason": ""}, None)
+    w.pump()
+    assert w.dynamo.entries("ACTIVE") and not w.sns.published
+
+
+def date_of(text):
+    return datetime.strptime(text, "%Y-%m-%d").date()
 
 
 def test_listing_shows_my_place_and_my_offer(full_day):
@@ -1202,7 +1324,8 @@ NOTIFY = {"doctorName": "Dr. Ravi Kumar", "localDate": "2026-12-01", "localStart
 EIGHT = [("AppointmentBooked", {}, "Appointment confirmed"), ("AppointmentCancelled", {"refundAmount": 300, "refundPercent": 100}, "Appointment cancelled"),
          ("AppointmentRescheduled", {}, "Appointment rescheduled"), ("HoldOfferIssued", {}, "A seat is held for you"),
          ("HoldOfferExpired", {}, "Your held seat has expired"), ("AppointmentReminder24h", {}, "Reminder: appointment in 24 hours"),
-         ("AppointmentReminder2h", {}, "Reminder: appointment in 2 hours"), ("AppointmentStatusChanged", {"status": "NO_SHOW"}, "Missed appointment")]
+         ("AppointmentReminder2h", {}, "Reminder: appointment in 2 hours"), ("AppointmentStatusChanged", {"status": "NO_SHOW"}, "Missed appointment"),
+         ("WaitlistClosed", {"date": "2026-12-01"}, "Removed from waitlist: doctor not available")]
 
 
 @pytest.mark.parametrize("kind,extra,subject", EIGHT)
@@ -1403,5 +1526,5 @@ def test_tables_and_settings_exist():
     assert all(t["PointInTimeRecoverySpecification"]["PointInTimeRecoveryEnabled"] for t in tables.values())
     names = {v["Properties"]["Name"] for v in data.values() if v["Type"] == "AWS::SSM::Parameter"}
     for p in ("booking/max-reschedules", "booking/reschedule-cutoff-hours", "booking/no-show-grace-hours",
-              "waitlist/hold-minutes", "waitlist/max-active"):
+              "waitlist/hold-minutes", "waitlist/max-active", "waitlist/min-notice-minutes"):
         assert f"/medislot/${{Environment}}/{p}" in names

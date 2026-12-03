@@ -19,6 +19,7 @@ Internal (direct Lambda invoke, never reachable through API Gateway):
     {"action": "cancelBlackoutDay", "doctorId": 42, "date": "2026-11-30", "reason": "..."}
         The doctor blacked out a day: every future slot on that local day that still has CONFIRMED appointments is
         cancelled exactly like POST /doctors/me/slots/{slotId}/cancel (slot CANCELLED, patients refunded 100 %).
+        Then DoctorDayBlackedOut is published, so the waitlist Lambda removes (and notifies) that day's waitlist.
     GET  /patients/me/dependents               PATIENT  my family members (people I book for)
     POST /patients/me/dependents               PATIENT  add a family member
     PATCH/DELETE /patients/me/dependents/{id}  PATIENT  edit / remove a family member
@@ -1257,6 +1258,9 @@ def cancel_day_by_doctor(doctor_id, day_text, reason, cid):
             skipped.append(slot_id)
         cancelled += len(appts)
         refunded += sum((money(a["refund"]["refundAmount"]) for a in appts), Decimal("0.00"))
+    # Tell the waitlist Lambda the whole day is gone: it removes every waiting patient from that day's waitlist
+    # and notifies each one once - also when nobody had booked a seat that day (no SlotCancelled is sent then).
+    publish([("DoctorDayBlackedOut", {"doctorId": doctor_id, "date": day.isoformat(), "reason": reason or None})], cid)
     emit("info", "blackout_day_swept", cid, doctorId=doctor_id, date=day.isoformat(), slots=len(slot_ids),
          cancelledAppointments=cancelled, skippedSlots=len(skipped))
     return {"ok": not skipped, "date": day.isoformat(), "slots": len(slot_ids), "cancelledAppointments": cancelled,

@@ -731,13 +731,13 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub 'medislot-${Environment}-notification-events'
-      Description: Patient notifications (booked, cancelled, rescheduled, hold offered / expired, 24 h and 2 h reminders).
+      Description: Patient notifications (booked, cancelled, rescheduled, hold offered / expired, removed from a waitlist, 24 h and 2 h reminders).
       EventBusName: !Ref BookingEventBus
       State: ENABLED
       EventPattern:
         source: [{prefix: 'medislot.'}]
         detail-type: [AppointmentBooked, AppointmentCancelled, AppointmentRescheduled, HoldOfferIssued, HoldOfferExpired,
-                      AppointmentReminder24h, AppointmentReminder2h]
+                      WaitlistClosed, AppointmentReminder24h, AppointmentReminder2h]
       Targets:
         - {Id: notifications-queue, Arn: !GetAtt NotificationsQueue.Arn, RetryPolicy: {MaximumRetryAttempts: 20, MaximumEventAgeInSeconds: 86400}}
   NoShowNotificationRule:
@@ -757,12 +757,12 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub 'medislot-${Environment}-waitlist-events'
-      Description: A freed seat is offered to the first waitlisted patient; a cancelled slot withdraws its offers.
+      Description: A freed seat is offered to the first waitlisted patient; a cancelled slot withdraws its offers; a blackout day closes its waitlist.
       EventBusName: !Ref BookingEventBus
       State: ENABLED
       EventPattern:
         source: [medislot.booking]
-        detail-type: [SlotSeatFreed, SlotCancelled]
+        detail-type: [SlotSeatFreed, SlotCancelled, DoctorDayBlackedOut]
       Targets:
         - {Id: waitlist-queue, Arn: !GetAtt WaitlistEventsQueue.Arn, RetryPolicy: {MaximumRetryAttempts: 20, MaximumEventAgeInSeconds: 86400}}
   NotificationsQueuePolicy:

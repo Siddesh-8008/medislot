@@ -336,6 +336,14 @@ Resources:
       Description: How long a freed seat is held for the waitlisted patient it is offered to.
       Value: '15'
 
+  WaitlistMinNoticeMinutesParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/medislot/${Environment}/waitlist/min-notice-minutes'
+      Type: String
+      Description: A seat freed less than this many minutes before its start is not offered to the waitlist (no notification); it goes back to normal booking.
+      Value: '60'
+
   WaitlistMaxActiveParameter:
     Type: AWS::SSM::Parameter
     Properties:
