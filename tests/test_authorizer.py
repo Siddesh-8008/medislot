@@ -6,6 +6,7 @@ Expected behaviour:
   * SSM or DynamoDB failure            -> exception (a real error that should trigger the alarm)
 """
 import os
+import secrets
 import sys
 import time
 
@@ -15,7 +16,7 @@ import pytest
 os.environ.setdefault("AWS_DEFAULT_REGION", "ap-south-1")
 os.environ.setdefault("ENVIRONMENT", "dev")
 
-SECRET = "test-signing-secret-that-is-at-least-32-bytes-long"
+SECRET = secrets.token_hex(32)  # random per test run: nothing secret-looking is committed
 ACCOUNT_ARN = "arn:aws:execute-api:ap-south-1:123456789012:abc/dev"
 
 
@@ -160,7 +161,7 @@ def test_tampered_token_unauthorized(monkeypatch):
 
 def test_wrong_secret_unauthorized(monkeypatch):
     setup(monkeypatch)
-    other = "another-secret-that-is-also-at-least-32-bytes-long"
+    other = secrets.token_hex(32)
     assert_denied(authorizer.handler(event(token(secret=other)), None))
 
 
