@@ -51,7 +51,8 @@ DEFINITION = AUTH["RescheduleStateMachine"]["Properties"]["Definition"]
 # ==============================================================================================================
 TABLES = {   # table suffix -> (partition key, sort key, {index: (partition key, sort key)})
     "Slots": ("doctor_id", "slot_key", {}),
-    "Idempotency": ("idempotency_key", None, {}),
+    "BookingIdempotency": ("idempotency_key", None, {}),
+    "RescheduleIdempotency": ("idempotency_key", None, {}),
     "WaitlistEntries": ("waitlist_key", "entry_key", {"GSI_Patient": ("patient_id", "joined_at")}),
     "Offers": ("offer_id", None, {"GSI_Status": ("status", "expires_at")}),
     "NotificationLog": ("dispatch_key", None, {}),
@@ -344,6 +345,9 @@ class Sfn:
                 cur = caught["Next"]
                 continue
             data = put_path(data, st.get("ResultPath", "$"), result)
+            if st.get("End"):
+                ex.update(status="SUCCEEDED", output=data)
+                return ex
             cur = st["Next"]
         raise AssertionError("state machine did not terminate")
 
@@ -525,13 +529,10 @@ def test_mandatory3_forced_failure_during_release_leaves_exactly_one_appointment
     assert data["appointment"]["slotId"] == original
     _assert_untouched(w, a, original, target)
     ex = w.sfn.only()
-    assert ex["status"] == "FAILED" and ex["error"] == "RescheduleCompensated"
     hist = ex["history"]
-    for state in ("ClaimTargetSeat", "MoveAppointment", "ReleaseOriginalSeat", "ReleaseFailed", "CompensateRevertMove",
-                  "CompensateReleaseTargetSeat", "RecordCompensated", "Compensated"):
-        assert state in hist, (state, hist)
-    assert "Finalize" not in hist
-    assert hist.index("MoveAppointment") < hist.index("ReleaseOriginalSeat") < hist.index("CompensateRevertMove")
+    assert hist == ["Validate", "IsValid", "ClaimTargetSeat", "IsClaimed", "MoveAppointment", "IsMoved",
+                    "ReleaseOriginalSeat", "Compensate", "RecordFailure"], hist       # one revert step, one record step
+    assert ex["output"]["compensate"] == {"outcome": "reverted", "failedStep": "RELEASE_ORIGINAL", "targetReleased": "released"}
     assert ex["retries"].count(("ReleaseOriginalSeat", "SeatReleaseError")) == 2           # retried before compensating
     assert w.metric_sum("ReschedulesCompensated") == 1 and w.metric_sum("ReschedulesSucceeded") == 0
     assert "AppointmentRescheduled" not in w.kinds_published()
@@ -600,8 +601,8 @@ def test_mandatory3_release_that_succeeded_before_a_crash_is_not_released_twice(
         st, data, _ = reschedule(w, w.p1, a, target)
     finally:
         booking.SAGA_STEPS["rescheduleReleaseOriginal"] = real
-    # The retry is caught by Catch (TimeoutError is not in the step's Retry list) -> RevertMove sees the original seat
-    # already released and goes FORWARD to Finalize instead of moving the appointment back onto a released seat.
+    # The retry is caught by Catch (TimeoutError is not in the step's Retry list) -> Compensate sees the original seat
+    # already released and finalizes FORWARD instead of moving the appointment back onto a released seat.
     assert st == 200 and data["appointment"]["slotId"] == target
     assert seats(w, original) == (0, 0) and seats(w, target) == (1, 0)
     rows = appts_of(w, w.p1)
@@ -895,7 +896,7 @@ def test_patient_cannot_cancel_while_a_reschedule_holds_the_lock(w):
     assert booking.acquire_reschedule_lock(a, "r-someone")
     st, data, headers = api(booking, "POST", f"/appointments/{a}/cancel", w.p1, body={})
     assert st == 409 and data["code"] == "RESCHEDULE_IN_PROGRESS" and headers.get("Retry-After")
-    w.dynamo.tables["Idempotency"][(booking.lock_key(a), None)]["lease_expires_at"] = 0      # lease ran out
+    w.dynamo.tables["RescheduleIdempotency"][(booking.lock_key(a), None)]["lease_expires_at"] = 0      # lease ran out
     assert api(booking, "POST", f"/appointments/{a}/cancel", w.p1, body={})[0] == 200
 
 
@@ -948,9 +949,73 @@ def test_state_machine_definition_is_complete():
             assert nxt is None or nxt in states, (name, nxt)
         if st["Type"] == "Task":
             assert st["Resource"] == "${BookingFunctionArn}" and st["Parameters"]["action"] in booking.SAGA_STEPS
-            assert any("States.ALL" in c["ErrorEquals"] for c in st.get("Catch", [])), name
-        assert st["Type"] in ("Succeed", "Fail") or "Next" in st or st["Type"] == "Choice", name
+            if name != "RecordFailure":                       # the last step: if even it fails, the execution FAILS
+                assert any("States.ALL" in c["ErrorEquals"] for c in st.get("Catch", [])), name
+        assert st["Type"] in ("Succeed", "Fail") or "Next" in st or st.get("End") or st["Type"] == "Choice", name
     assert AUTH["RescheduleStateMachine"]["Properties"]["StateMachineType"] == "STANDARD"
+
+
+def test_every_failure_goes_through_one_compensate_and_one_record_failure():
+    states = DEFINITION["States"]
+    forward = ("Validate", "ClaimTargetSeat", "MoveAppointment", "ReleaseOriginalSeat")
+    for name in forward:
+        assert [c["Next"] for c in states[name]["Catch"]] == ["Compensate"], name
+    for name in ("IsValid", "IsClaimed", "IsMoved"):
+        assert states[name]["Default"] == "Compensate", name
+    assert states["Compensate"]["Next"] == "RecordFailure" and states["Compensate"]["Catch"][0]["Next"] == "RecordFailure"
+    assert states["RecordFailure"].get("End") is True
+    compensating = [n for n, st in states.items() if st["Type"] == "Task" and st["Parameters"]["action"] == "rescheduleCompensate"]
+    recording = [n for n, st in states.items() if st["Type"] == "Task" and st["Parameters"]["action"] == "rescheduleRecordFailure"]
+    assert compensating == ["Compensate"] and recording == ["RecordFailure"]
+    assert not [n for n, st in states.items() if st["Type"] in ("Pass", "Fail")]
+
+
+def test_compensate_that_keeps_failing_is_recorded_as_needs_attention_and_keeps_the_lock(w):
+    original, target = w.slot(w.doc, start=day_at(3)), w.slot(w.doc, start=day_at(4))
+    a = book(w, w.p1, original)
+    real = booking.SAGA_STEPS["rescheduleCompensate"]
+    booking.SAGA_STEPS["rescheduleCompensate"] = lambda state, cid: (_ for _ in ()).throw(RuntimeError("compensation down"))
+    try:
+        st, data, _ = reschedule(w, w.p1, a, target, fault="release-original")
+    finally:
+        booking.SAGA_STEPS["rescheduleCompensate"] = real
+    assert st == 500 and data["code"] == "RESCHEDULE_NEEDS_ATTENTION"
+    assert w.metric_sum("SagaCompensationFailures") == 1
+    assert w.sfn.only()["history"][-2:] == ["Compensate", "RecordFailure"]
+    assert booking.reschedule_lock_owner(a)                          # nobody may touch the half-moved appointment
+
+
+def test_crash_after_the_target_seat_was_claimed_gives_the_seat_back(w):
+    original, target = w.slot(w.doc, start=day_at(3)), w.slot(w.doc, start=day_at(4))
+    a = book(w, w.p1, original)
+    real = booking.SAGA_STEPS["rescheduleClaimTarget"]
+
+    def claim_then_crash(state, cid):
+        real(state, cid)
+        raise TimeoutError("Lambda timed out after the claim committed")
+    booking.SAGA_STEPS["rescheduleClaimTarget"] = claim_then_crash
+    try:
+        st, data, _ = reschedule(w, w.p1, a, target)
+    finally:
+        booking.SAGA_STEPS["rescheduleClaimTarget"] = real
+    assert st == 409 and data["code"] == "RESCHEDULE_COMPENSATED" and data["failedStep"] == "CLAIM_TARGET"
+    _assert_untouched(w, a, original, target)
+
+
+def test_booking_and_reschedule_idempotency_use_separate_tables(w):
+    original, target = w.slot(w.doc, start=day_at(3)), w.slot(w.doc, start=day_at(4))
+    a = book(w, w.p1, original)
+    assert reschedule(w, w.p1, a, target, key="separate-tables-key")[0] == 200
+    booking_keys = [k[0] for k in w.dynamo.tables["BookingIdempotency"]]
+    resched_keys = [k[0] for k in w.dynamo.tables["RescheduleIdempotency"]]
+    assert booking_keys and all(k.startswith("BOOK#") for k in booking_keys)
+    assert resched_keys == [f"RESCHED#{w.p1}#separate-tables-key"]
+    data = stack("data-stack.yaml")
+    names = {v["Properties"]["TableName"] for v in data.values() if v["Type"] == "AWS::DynamoDB::Table"}
+    assert {"MediSlot-${Environment}-BookingIdempotency", "MediSlot-${Environment}-RescheduleIdempotency"} <= names
+    assert "MediSlot-${Environment}-Idempotency" not in names
+    env = AUTH["BookingFunction"]["Properties"]["Environment"]["Variables"]
+    assert "IDEMPOTENCY_TABLE" not in env and {"BOOKING_IDEMPOTENCY_TABLE", "RESCHEDULE_IDEMPOTENCY_TABLE"} <= set(env)
 
 
 # ==============================================================================================================

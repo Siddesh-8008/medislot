@@ -564,7 +564,9 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-Slots'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
-                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-Idempotency'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-BookingIdempotency'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-RescheduleIdempotency'
               - Effect: Allow
                 Action: [events:PutEvents]
                 Resource: !GetAtt BookingEventBus.Arn
@@ -602,7 +604,8 @@ Resources:
           ENVIRONMENT: !Ref Environment
           EVENT_BUS_NAME: !Ref BookingEventBus
           SLOTS_TABLE: !Sub 'MediSlot-${Environment}-Slots'
-          IDEMPOTENCY_TABLE: !Sub 'MediSlot-${Environment}-Idempotency'
+          BOOKING_IDEMPOTENCY_TABLE: !Sub 'MediSlot-${Environment}-BookingIdempotency'
+          RESCHEDULE_IDEMPOTENCY_TABLE: !Sub 'MediSlot-${Environment}-RescheduleIdempotency'
           OFFERS_TABLE: !Sub 'MediSlot-${Environment}-Offers'
           WAITLIST_TABLE: !Sub 'MediSlot-${Environment}-WaitlistEntries'
           # Built from the name (not !Ref) because the state machine itself references this function's ARN.
@@ -1054,7 +1057,7 @@ Resources:
       DefinitionSubstitutions:
         BookingFunctionArn: !GetAtt BookingFunction.Arn
       Definition:
-        Comment: MediSlot reschedule saga - claim the new seat, move the appointment, release the old seat; on any failure after the claim, move it back and give the new seat back.
+        Comment: MediSlot reschedule saga - claim the new seat, move the appointment, release the old seat. Every failure goes to ONE Compensate step (it undoes whatever really happened) and then ONE RecordFailure step.
         StartAt: Validate
         States:
           Validate:
@@ -1065,13 +1068,13 @@ Resources:
             Retry:
               - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException, OperationalError, InterfaceError, ClientError], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
             Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: RecordFailure}
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Compensate}
             Next: IsValid
           IsValid:
             Type: Choice
             Choices:
               - {Variable: $.validate.ok, BooleanEquals: true, Next: ClaimTargetSeat}
-            Default: RecordFailure
+            Default: Compensate
           ClaimTargetSeat:
             Type: Task
             Resource: '${BookingFunctionArn}'
@@ -1080,18 +1083,13 @@ Resources:
             Retry:
               - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException, ClientError], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
             Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: ClaimFailed}
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Compensate}
             Next: IsClaimed
-          ClaimFailed:
-            Type: Pass
-            Result: CLAIM_TARGET
-            ResultPath: $.failedStep
-            Next: CompensateRevertMove
           IsClaimed:
             Type: Choice
             Choices:
               - {Variable: $.claim.ok, BooleanEquals: true, Next: MoveAppointment}
-            Default: RecordFailure
+            Default: Compensate
           MoveAppointment:
             Type: Task
             Resource: '${BookingFunctionArn}'
@@ -1100,18 +1098,13 @@ Resources:
             Retry:
               - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException, OperationalError, InterfaceError, ClientError], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
             Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: MoveFailed}
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Compensate}
             Next: IsMoved
           IsMoved:
             Type: Choice
             Choices:
               - {Variable: $.move.ok, BooleanEquals: true, Next: ReleaseOriginalSeat}
-            Default: MoveFailed
-          MoveFailed:
-            Type: Pass
-            Result: MOVE_APPOINTMENT
-            ResultPath: $.failedStep
-            Next: CompensateRevertMove
+            Default: Compensate
           ReleaseOriginalSeat:
             Type: Task
             Resource: '${BookingFunctionArn}'
@@ -1121,13 +1114,8 @@ Resources:
               - {ErrorEquals: [SeatReleaseError], IntervalSeconds: 1, MaxAttempts: 2, BackoffRate: 2}
               - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException, ClientError], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
             Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: ReleaseFailed}
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: Compensate}
             Next: Finalize
-          ReleaseFailed:
-            Type: Pass
-            Result: RELEASE_ORIGINAL
-            ResultPath: $.failedStep
-            Next: CompensateRevertMove
           Finalize:
             Type: Task
             Resource: '${BookingFunctionArn}'
@@ -1140,46 +1128,20 @@ Resources:
             Next: Rescheduled
           Rescheduled:
             Type: Succeed
-          CompensateRevertMove:
+          # The single revert step for every failure above. It works out from the record and the appointment row what
+          # actually happened (move back, give the new seat back, or - if the old seat is already gone - finish forward).
+          Compensate:
             Type: Task
             Resource: '${BookingFunctionArn}'
-            Parameters: {action: rescheduleRevertMove, input.$: '$'}
-            ResultPath: $.revert
+            Parameters: {action: rescheduleCompensate, input.$: '$'}
+            ResultPath: $.compensate
             Retry:
               - {ErrorEquals: [States.ALL], IntervalSeconds: 2, MaxAttempts: 5, BackoffRate: 2}
             Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.compensationError, Next: CompensationFailed}
-            Next: AfterRevert
-          AfterRevert:
-            Type: Choice
-            Choices:
-              - {Variable: $.revert.outcome, StringEquals: completed_forward, Next: Finalize}
-              - {Variable: $.revert.releaseTarget, BooleanEquals: true, Next: CompensateReleaseTargetSeat}
-            Default: RecordCompensated
-          CompensateReleaseTargetSeat:
-            Type: Task
-            Resource: '${BookingFunctionArn}'
-            Parameters: {action: rescheduleReleaseTarget, input.$: '$'}
-            ResultPath: $.releaseTarget
-            Retry:
-              - {ErrorEquals: [States.ALL], IntervalSeconds: 2, MaxAttempts: 5, BackoffRate: 2}
-            Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.compensationError, Next: CompensationFailed}
-            Next: RecordCompensated
-          RecordCompensated:
-            Type: Task
-            Resource: '${BookingFunctionArn}'
-            Parameters: {action: rescheduleRecordFailure, input.$: '$'}
-            ResultPath: $.recorded
-            Retry:
-              - {ErrorEquals: [States.ALL], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
-            Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.recordError, Next: Compensated}
-            Next: Compensated
-          Compensated:
-            Type: Fail
-            Error: RescheduleCompensated
-            Cause: The appointment could not be moved. It was kept at its original time and the new seat was given back.
+              - {ErrorEquals: [States.ALL], ResultPath: $.compensationError, Next: RecordFailure}
+            Next: RecordFailure
+          # The single terminal step for every failure: stores the API answer, frees the lock, emits the metric
+          # (ReschedulesRejected / ReschedulesCompensated / SagaCompensationFailures).
           RecordFailure:
             Type: Task
             Resource: '${BookingFunctionArn}'
@@ -1187,25 +1149,7 @@ Resources:
             ResultPath: $.recorded
             Retry:
               - {ErrorEquals: [States.ALL], IntervalSeconds: 1, MaxAttempts: 3, BackoffRate: 2}
-            Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.recordError, Next: Rejected}
-            Next: Rejected
-          Rejected:
-            Type: Succeed
-          CompensationFailed:
-            Type: Task
-            Resource: '${BookingFunctionArn}'
-            Parameters: {action: rescheduleCompensationFailed, input.$: '$'}
-            ResultPath: $.recorded
-            Retry:
-              - {ErrorEquals: [States.ALL], IntervalSeconds: 1, MaxAttempts: 2, BackoffRate: 2}
-            Catch:
-              - {ErrorEquals: [States.ALL], ResultPath: $.recordError, Next: CompensationFailedEnd}
-            Next: CompensationFailedEnd
-          CompensationFailedEnd:
-            Type: Fail
-            Error: RescheduleCompensationFailed
-            Cause: Compensation could not finish - the appointment needs a manual check (SagaCompensationFailures alarm).
+            End: true
 
   # ---- Milestone 6 API routes (same REST API, stage and JWT authorizer).
   AppointmentRescheduleResource:

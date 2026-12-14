@@ -74,10 +74,31 @@ Resources:
       SSESpecification:
         SSEEnabled: true
 
-  IdempotencyTable:
+  BookingIdempotencyTable:
+    # POST /appointments idempotency records (BOOK#<patientId>#<key>): status, request_hash, attempt_id, lease, seat_claimed, stored response.
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Sub 'MediSlot-${Environment}-Idempotency'
+      TableName: !Sub 'MediSlot-${Environment}-BookingIdempotency'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idempotency_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idempotency_key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  RescheduleIdempotencyTable:
+    # Reschedule idempotency records (RESCHED#<patientId>#<key>: execution_name, request_json, target_claimed, original_released, target_released, stored response) and saga locks (LOCK#APPT#<id>).
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'MediSlot-${Environment}-RescheduleIdempotency'
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: idempotency_key
@@ -363,8 +384,10 @@ Outputs:
     Value: !Ref DoctorPhotosBucket
   SlotsTableName:
     Value: !Ref SlotsTable
-  IdempotencyTableName:
-    Value: !Ref IdempotencyTable
+  BookingIdempotencyTableName:
+    Value: !Ref BookingIdempotencyTable
+  RescheduleIdempotencyTableName:
+    Value: !Ref RescheduleIdempotencyTable
   AuthTokensTableName:
     Value: !Ref AuthTokensTable
   WaitlistEntriesTableName:

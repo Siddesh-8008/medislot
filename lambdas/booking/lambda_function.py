@@ -32,7 +32,7 @@ Family members
     appointments stays per ACCOUNT (it limits how many seats one login can hold).
 
 How a booking stays correct under contention (full write-up: MILESTONE5.md "Concurrency design note")
-    1. Idempotency claim (DynamoDB Idempotency table, conditional put). The key is scoped to the patient:
+    1. Idempotency claim (DynamoDB BookingIdempotency table, conditional put). The key is scoped to the patient:
        BOOK#<patientId>#<client key>. Same key + same body -> the stored original response is replayed.
        Same key + different body -> 422. Same key while the first request is still running -> 409.
     2. Read-only checks in RDS: patient account, the doctor still offers the slot's consultation type
@@ -146,8 +146,15 @@ def slots_table():
     return os.environ.get("SLOTS_TABLE") or f"MediSlot-{env_name()}-Slots"
 
 
-def idempotency_table():
-    return os.environ.get("IDEMPOTENCY_TABLE") or f"MediSlot-{env_name()}-Idempotency"
+def booking_idempotency_table():
+    """POST /appointments idempotency records only (key BOOK#<patientId>#<client key>)."""
+    return os.environ.get("BOOKING_IDEMPOTENCY_TABLE") or f"MediSlot-{env_name()}-BookingIdempotency"
+
+
+def reschedule_idempotency_table():
+    """Reschedule idempotency records (RESCHED#<patientId>#<client key>) and the per-appointment saga locks
+    (LOCK#APPT#<id>). Kept apart from bookings because the two records carry different fields."""
+    return os.environ.get("RESCHEDULE_IDEMPOTENCY_TABLE") or f"MediSlot-{env_name()}-RescheduleIdempotency"
 
 
 def event_bus():
@@ -466,7 +473,7 @@ def claim_seat(slot, idem_key, attempt_id, now):
                                            now=iso(now), open="OPEN", **({"v": int(version)} if version is not None else {})),
     }
     idem_update = {
-        "TableName": idempotency_table(), "Key": {"idempotency_key": {"S": idem_key}},
+        "TableName": booking_idempotency_table(), "Key": {"idempotency_key": {"S": idem_key}},
         "UpdateExpression": "SET seat_claimed = :t, claimed_version = :nv",
         "ConditionExpression": "attempt_id = :aid AND #st = :prog",
         "ExpressionAttributeNames": {"#st": "status"},
@@ -560,14 +567,14 @@ def idem_begin(key, req_hash, patient_id, slot_id):
     for _ in range(3):
         try:
             # TTL deletion is lazy (can take hours), so an expired record counts as absent here.
-            ddb.put_item(TableName=idempotency_table(), Item={k: _av(v) for k, v in item.items()},
+            ddb.put_item(TableName=booking_idempotency_table(), Item={k: _av(v) for k, v in item.items()},
                          ConditionExpression="attribute_not_exists(idempotency_key) OR expires_at < :now",
                          ExpressionAttributeValues=_vals(now=int(now)))
             return "new", item, attempt_id
         except Exception as exc:  # noqa: BLE001
             if _code(exc) != "ConditionalCheckFailedException":
                 raise
-        res = ddb.get_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": key}}, ConsistentRead=True)
+        res = ddb.get_item(TableName=booking_idempotency_table(), Key={"idempotency_key": {"S": key}}, ConsistentRead=True)
         rec = _item(res.get("Item"))
         if not rec:
             continue  # released between our put and get: try to claim again
@@ -579,7 +586,7 @@ def idem_begin(key, req_hash, patient_id, slot_id):
             return "in_progress", rec, None
         try:  # the earlier attempt died mid-way: take the record over (and any seat it already claimed)
             ddb.update_item(
-                TableName=idempotency_table(), Key={"idempotency_key": {"S": key}},
+                TableName=booking_idempotency_table(), Key={"idempotency_key": {"S": key}},
                 UpdateExpression="SET attempt_id = :new, lease_expires_at = :lease",
                 ConditionExpression="attempt_id = :old AND #st = :prog",
                 ExpressionAttributeNames={"#st": "status"},
@@ -597,7 +604,7 @@ def idem_begin(key, req_hash, patient_id, slot_id):
 def idem_complete(key, attempt_id, status, payload, cid):
     try:
         ddb.update_item(
-            TableName=idempotency_table(), Key={"idempotency_key": {"S": key}},
+            TableName=booking_idempotency_table(), Key={"idempotency_key": {"S": key}},
             UpdateExpression="SET #st = :done, response_status = :code, response_body = :body, completed_at = :at"
                              + (", appointment_id = :aid" if payload.get("appointment") else ""),
             ConditionExpression="attempt_id = :me",
@@ -612,7 +619,7 @@ def idem_complete(key, attempt_id, status, payload, cid):
 def idem_release(key, attempt_id, cid):
     """Forget a key whose request did not reach a final answer, so the client can retry with the same key."""
     try:
-        ddb.delete_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": key}},
+        ddb.delete_item(TableName=booking_idempotency_table(), Key={"idempotency_key": {"S": key}},
                         ConditionExpression="attempt_id = :me", ExpressionAttributeValues=_vals(me=attempt_id))
     except Exception as exc:  # noqa: BLE001
         emit("warning", "idempotency_release_failed", cid, error=type(exc).__name__)
@@ -1680,18 +1687,22 @@ def change_dependent(event, uid, dependent_id, method, cid):
 # Step Functions retry (or a crash half-way) can never claim or release a seat twice:
 #
 #   Validate -> ClaimTarget -> MoveAppointment -> ReleaseOriginal -> Finalize
-#                   |               |                  |
-#                   +---------------+------------------+--> CompensateRevertMove -> CompensateReleaseTarget
-#                                                                               -> RecordCompensated (FAIL)
+#       |            |               |                  |
+#       +------------+---------------+------------------+--> Compensate -> RecordFailure
 #
 #   * ClaimTarget   +1 seat on the new slot (optimistic concurrency, same as booking) and mark target_claimed on the
 #                   reschedule record IN THE SAME DynamoDB transaction.
 #   * MoveAppointment  RDS: the one appointment row is updated in place (slot, times, reschedule_count + 1). The
 #                   patient therefore always holds exactly ONE appointment - there is never a second row.
 #   * ReleaseOriginal  -1 seat on the old slot, again together with original_released on the record.
-#   * Compensation: move the row back (only if the old seat was NOT released) and give the new seat back.
-# A DynamoDB lock item (LOCK#APPT#<id>, 10 minute lease) stops a patient cancellation or a second reschedule from
-# changing the appointment while the saga runs.
+#   * Compensate    ONE revert step for every failure, whichever step failed. It reads what actually happened (the
+#                   record flags + the appointment row) and undoes only that: moves the row back if it was moved,
+#                   gives the new seat back if it was claimed. If the old seat was already released the move is
+#                   really finished, so it finalizes forward instead. Safe to retry.
+#   * RecordFailure ONE terminal step for every failure: stores the answer the API returns and frees the lock.
+# Idempotency records and the lock item (LOCK#APPT#<id>, 10 minute lease) live in the RescheduleIdempotency table,
+# separate from booking idempotency. The lock stops a patient cancellation or a second reschedule from changing the
+# appointment while the saga runs.
 sfn = boto3.client("stepfunctions", config=_cfg)
 RESCHEDULE_LOCK_SECONDS = 600
 RESCHEDULE_RECORD_TTL = 24 * 3600
@@ -1723,7 +1734,7 @@ def lock_key(appointment_id):
 def reschedule_lock_owner(appointment_id):
     """The saga execution that is moving this appointment right now, or None. An expired lease does not count."""
     try:
-        res = ddb.get_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": lock_key(appointment_id)}},
+        res = ddb.get_item(TableName=reschedule_idempotency_table(), Key={"idempotency_key": {"S": lock_key(appointment_id)}},
                            ConsistentRead=True)
     except Exception as exc:  # noqa: BLE001 - never block a cancellation because the lock could not be read
         emit("warning", "reschedule_lock_read_failed", None, appointmentId=appointment_id, error=type(exc).__name__)
@@ -1735,7 +1746,7 @@ def reschedule_lock_owner(appointment_id):
 def acquire_reschedule_lock(appointment_id, owner):
     now = int(time.time())
     try:
-        ddb.put_item(TableName=idempotency_table(),
+        ddb.put_item(TableName=reschedule_idempotency_table(),
                      Item={k: _av(v) for k, v in {"idempotency_key": lock_key(appointment_id), "owner": owner,
                                                    "lease_expires_at": now + RESCHEDULE_LOCK_SECONDS,
                                                    "expires_at": now + 2 * RESCHEDULE_LOCK_SECONDS}.items()},
@@ -1750,7 +1761,7 @@ def acquire_reschedule_lock(appointment_id, owner):
 
 def release_reschedule_lock(appointment_id, owner):
     try:
-        ddb.delete_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": lock_key(appointment_id)}},
+        ddb.delete_item(TableName=reschedule_idempotency_table(), Key={"idempotency_key": {"S": lock_key(appointment_id)}},
                         ConditionExpression="#o = :me", ExpressionAttributeNames={"#o": "owner"},
                         ExpressionAttributeValues=_vals(me=owner))
     except Exception as exc:  # noqa: BLE001 - not ours any more, or already gone: the lease expires anyway
@@ -1759,7 +1770,7 @@ def release_reschedule_lock(appointment_id, owner):
 
 
 def resched_record(key):
-    res = ddb.get_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": key}}, ConsistentRead=True)
+    res = ddb.get_item(TableName=reschedule_idempotency_table(), Key={"idempotency_key": {"S": key}}, ConsistentRead=True)
     return _item(res.get("Item"))
 
 
@@ -1768,14 +1779,14 @@ def resched_begin(key, req_hash, request):
     so a retry with the same key re-sends the SAME input (Step Functions treats same name + same input as idempotent)."""
     now = int(time.time())
     name = f"r-{hashlib.sha256(key.encode()).hexdigest()[:40]}-{now}"
-    item = {"idempotency_key": key, "status": "IN_PROGRESS", "kind": "RESCHEDULE", "request_hash": req_hash,
+    item = {"idempotency_key": key, "status": "IN_PROGRESS", "request_hash": req_hash,
             "patient_id": str(request["patientId"]), "appointment_id": int(request["appointmentId"]),
             "slot_id": request["targetSlotId"], "execution_name": name, "created_at": iso(utcnow()),
             "expires_at": now + RESCHEDULE_RECORD_TTL}
     item["request_json"] = json.dumps({**request, "executionName": name, "idempotencyKey": key}, sort_keys=True)
     for _ in range(3):
         try:
-            ddb.put_item(TableName=idempotency_table(), Item={k: _av(v) for k, v in item.items()},
+            ddb.put_item(TableName=reschedule_idempotency_table(), Item={k: _av(v) for k, v in item.items()},
                          ConditionExpression="attribute_not_exists(idempotency_key) OR expires_at < :now",
                          ExpressionAttributeValues=_vals(now=now))
             return "new", item
@@ -1792,7 +1803,7 @@ def resched_begin(key, req_hash, request):
 
 
 def resched_complete(key, status, payload):
-    ddb.update_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": key}},
+    ddb.update_item(TableName=reschedule_idempotency_table(), Key={"idempotency_key": {"S": key}},
                     UpdateExpression="SET #st = :done, response_status = :code, response_body = :body, completed_at = :at",
                     ExpressionAttributeNames={"#st": "status"},
                     ExpressionAttributeValues=_vals(done="COMPLETED", code=int(status), body=json.dumps(payload, default=str),
@@ -1862,7 +1873,7 @@ def reschedule(event, appointment_id, uid, cid):
             emit("error", "reschedule_start_failed", cid, appointmentId=appointment_id, error=type(exc).__name__)
             if state == "new":
                 try:
-                    ddb.delete_item(TableName=idempotency_table(), Key={"idempotency_key": {"S": key}},
+                    ddb.delete_item(TableName=reschedule_idempotency_table(), Key={"idempotency_key": {"S": key}},
                                     ConditionExpression="#st = :p", ExpressionAttributeNames={"#st": "status"},
                                     ExpressionAttributeValues=_vals(p="IN_PROGRESS"))
                 except Exception:  # noqa: BLE001
@@ -1899,7 +1910,7 @@ def _seat_update(slot_id, delta_booked, cond, values, delta_held=0):
 
 
 def _flag_update(key, flag, cond, values=None):
-    return {"TableName": idempotency_table(), "Key": {"idempotency_key": {"S": key}},
+    return {"TableName": reschedule_idempotency_table(), "Key": {"idempotency_key": {"S": key}},
             "UpdateExpression": f"SET {flag} = :t, {flag}_at = :at", "ConditionExpression": cond,
             "ExpressionAttributeValues": _vals(**{"t": True, "at": iso(utcnow()), **(values or {})})}
 
@@ -2108,13 +2119,12 @@ def saga_release_original(state, cid):
     return {"ok": True}
 
 
-def saga_revert_move(state, cid):
-    """Compensation 1/2: put the appointment back on its original slot. Idempotent; decides whether the new seat must
-    be given back. If the OLD seat was already released the move is really finished - going back would leave the
-    appointment without a seat - so the saga goes forward to Finalize instead."""
+def _revert_move(state, rec, cid):
+    """Put the appointment back on its original slot. Idempotent; decides whether the new seat must be given back.
+    If the OLD seat was already released the move is really finished - going back would leave the appointment
+    without a seat - so the caller goes forward and finalizes instead."""
     req, v = state["request"], state.get("validate") or {}
-    key, aid, target = req["idempotencyKey"], int(req["appointmentId"]), req["targetSlotId"]
-    rec = resched_record(key)
+    aid, target = int(req["appointmentId"]), req["targetSlotId"]
     if not v.get("ok"):
         return {"outcome": "not_moved", "releaseTarget": bool(rec.get("target_claimed"))}
     if rec.get("original_released"):
@@ -2154,17 +2164,43 @@ def saga_revert_move(state, cid):
     return out
 
 
-def saga_release_target(state, cid):
-    """Compensation 2/2: give the claimed seat on the new slot back (exactly once)."""
-    req = state["request"]
-    key = req["idempotencyKey"]
-    rec = resched_record(key)
+def _release_target(req, rec, cid):
+    """Give the claimed seat on the new slot back (exactly once - guarded by target_released on the record)."""
     if not rec.get("target_claimed") or rec.get("target_released"):
-        return {"ok": True, "already": True}
-    outcome = _release_with_flag(req["targetSlotId"], key, "target_released",
+        return "already"
+    outcome = _release_with_flag(req["targetSlotId"], req["idempotencyKey"], "target_released",
                                  "target_claimed = :t AND attribute_not_exists(target_released)", cid, 5)
     emit("warning", "reschedule_compensation_release_target", cid, slotId=req["targetSlotId"], outcome=outcome)
-    return {"ok": True, "outcome": outcome}
+    return outcome
+
+
+STEP_RESULTS = (("validate", "VALIDATE"), ("claim", "CLAIM_TARGET"), ("move", "MOVE_APPOINTMENT"),
+                ("release", "RELEASE_ORIGINAL"))
+
+
+def failed_step(state):
+    """The first forward step that did not report ok. A step that raised has no result at all (Catch put the error in
+    $.error instead), so a missing result counts as failed too."""
+    return next((name for key, name in STEP_RESULTS if not (state.get(key) or {}).get("ok")), "FINALIZE")
+
+
+def saga_compensate(state, cid):
+    """The ONE revert step, used whichever step failed. It never trusts which step Step Functions came from: it reads
+    the record flags and the appointment row and undoes exactly what really happened. Every part is idempotent, so a
+    retried Compensate is safe.
+      -> {"outcome": not_moved | reverted | cancelled | missing | unexpected | completed_forward,
+          "failedStep": ..., "targetReleased": released | already | inconsistent | None}"""
+    req = state["request"]
+    step, rec = failed_step(state), resched_record(req["idempotencyKey"])
+    if rec.get("status") == "COMPLETED":
+        # An earlier attempt of this step already finalized forward and stored the answer: nothing left to do.
+        return {"outcome": "completed_forward", "failedStep": step, "targetReleased": None}
+    revert = _revert_move(state, rec, cid)
+    if revert["outcome"] == "completed_forward":
+        fin = saga_finalize(state, cid)          # stores the answer + frees the lock; RecordFailure then does nothing
+        return {"outcome": "completed_forward", "failedStep": step, "targetReleased": None, "status": fin["status"]}
+    released = _release_target(req, resched_record(req["idempotencyKey"]), cid) if revert["releaseTarget"] else None
+    return {"outcome": revert["outcome"], "failedStep": step, "targetReleased": released}
 
 
 def saga_finalize(state, cid):
@@ -2229,14 +2265,48 @@ def saga_finalize(state, cid):
     return {"ok": status == 200, "status": status}
 
 
+def _record_compensation_failed(state, cid):
+    """Compensate itself kept failing: the appointment may be half-moved. Alarm, answer 500, and KEEP the lock until
+    its lease runs out so nobody acts on the appointment meanwhile."""
+    req = state["request"]
+    metric("SagaCompensationFailures", 1)
+    emit("error", "reschedule_compensation_failed", cid, appointmentId=req["appointmentId"], targetSlot=req["targetSlotId"],
+         failedStep=failed_step(state), error=(state.get("error") or {}).get("Error"),
+         compensationError=(state.get("compensationError") or {}).get("Error"))
+    resched_complete(req["idempotencyKey"], 500, msg(req.get("correlationId") or cid,
+                     "Something went wrong while moving your appointment and our team has been alerted. "
+                     "Please check your appointments before trying again.", "RESCHEDULE_NEEDS_ATTENTION"))
+    return {"recorded": True, "status": 500}
+
+
 def saga_record_failure(state, cid):
-    """Terminal step for a rejected request or a compensated failure: store the answer, free the lock, count it."""
-    req, v = state["request"], state.get("validate") or {}
+    """The ONE terminal step for every failure (always runs after Compensate): store the answer the API returns, free
+    the lock, count it.
+      * Compensate finalized forward       -> nothing to do, Finalize already stored a 200.
+      * Compensate itself failed           -> 500 RESCHEDULE_NEEDS_ATTENTION, lock kept.
+      * Validate / ClaimTarget said no     -> that step's own answer (e.g. 409 SLOT_FULL).
+      * Validate crashed                   -> 503 RESCHEDULE_FAILED.
+      * anything else (claim/move/release) -> 409 RESCHEDULE_COMPENSATED with the failed step."""
+    req, comp = state["request"], state.get("compensate") or {}
     key, aid, rcid = req["idempotencyKey"], int(req["appointmentId"]), req.get("correlationId") or cid
-    if state.get("failedStep"):
-        revert = (state.get("revert") or {}).get("outcome")
+    if comp.get("outcome") == "completed_forward":
+        return {"recorded": False, "completedForward": True}
+    if state.get("compensationError"):
+        return _record_compensation_failed(state, cid)
+    step = comp.get("failedStep") or failed_step(state)
+    rejection = next((state[k] for k in ("validate", "claim") if isinstance(state.get(k), dict) and state[k].get("ok") is False), None)
+    if rejection:
+        status, code = int(rejection["status"]), rejection["code"]
+        metric("ReschedulesRejected", 1, Reason=code)
+        payload = msg(rcid, rejection["message"], code)
+    elif step == "VALIDATE":
+        status, code = 503, "RESCHEDULE_FAILED"
+        metric("ReschedulesRejected", 1, Reason=code)
+        payload = msg(rcid, "The reschedule could not be completed. Your appointment was not changed.", code)
+    else:
+        revert = comp.get("outcome")
         metric("ReschedulesCompensated", 1)
-        emit("warning", "reschedule_compensated", cid, appointmentId=aid, step=state["failedStep"], revert=revert,
+        emit("warning", "reschedule_compensated", cid, appointmentId=aid, step=step, revert=revert,
              error=(state.get("error") or {}).get("Error"), detail=str((state.get("error") or {}).get("Cause", ""))[:300])
         appt = None
         try:
@@ -2249,40 +2319,15 @@ def saga_record_failure(state, cid):
             emit("warning", "reschedule_failure_lookup_failed", cid, error=type(exc).__name__)
         text = ("This appointment was cancelled while it was being moved." if revert == "cancelled" else
                 "Your appointment could not be moved, so it stays at its original time. Nothing else changed.")
-        status, payload = 409, msg(rcid, text, "RESCHEDULE_COMPENSATED", appointment=appt, failedStep=state["failedStep"])
-    else:
-        failure = next((state[k] for k in ("validate", "claim") if isinstance(state.get(k), dict) and state[k].get("ok") is False), None)
-        if failure:
-            status, code, text = int(failure["status"]), failure["code"], failure["message"]
-        else:
-            status, code, text = 503, "RESCHEDULE_FAILED", "The reschedule could not be completed. Your appointment was not changed."
-        metric("ReschedulesRejected", 1, Reason=code)
-        payload = msg(rcid, text, code)
+        status, payload = 409, msg(rcid, text, "RESCHEDULE_COMPENSATED", appointment=appt, failedStep=step)
     resched_complete(key, status, payload)
     release_reschedule_lock(aid, req["executionName"])     # only removes the lock if THIS execution holds it
     return {"recorded": True, "status": status}
 
 
-def saga_compensation_failed(state, cid):
-    req = state["request"]
-    metric("SagaCompensationFailures", 1)
-    emit("error", "reschedule_compensation_failed", cid, appointmentId=req["appointmentId"], targetSlot=req["targetSlotId"],
-         failedStep=state.get("failedStep"), error=(state.get("error") or {}).get("Error"),
-         compensationError=(state.get("compensationError") or {}).get("Error"))
-    try:
-        resched_complete(req["idempotencyKey"], 500, msg(req.get("correlationId") or cid,
-                         "Something went wrong while moving your appointment and our team has been alerted. "
-                         "Please check your appointments before trying again.", "RESCHEDULE_NEEDS_ATTENTION"))
-    except Exception as exc:  # noqa: BLE001
-        emit("error", "reschedule_record_failed", cid, error=type(exc).__name__)
-    # The lock is deliberately KEPT until its lease runs out: nobody should act on a half-moved appointment meanwhile.
-    return {"recorded": True}
-
-
 SAGA_STEPS = {"rescheduleValidate": saga_validate, "rescheduleClaimTarget": saga_claim_target, "rescheduleMove": saga_move,
-              "rescheduleReleaseOriginal": saga_release_original, "rescheduleRevertMove": saga_revert_move,
-              "rescheduleReleaseTarget": saga_release_target, "rescheduleFinalize": saga_finalize,
-              "rescheduleRecordFailure": saga_record_failure, "rescheduleCompensationFailed": saga_compensation_failed}
+              "rescheduleReleaseOriginal": saga_release_original, "rescheduleFinalize": saga_finalize,
+              "rescheduleCompensate": saga_compensate, "rescheduleRecordFailure": saga_record_failure}
 
 
 # =========================================================================== Milestone 6: accept a waitlist offer

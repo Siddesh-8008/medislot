@@ -318,10 +318,10 @@ def to_av(v):
 
 
 class FakeDynamo:
-    KEYS = {"Slots": "slot_id", "Idempotency": "idempotency_key"}
+    KEYS = {"Slots": "slot_id", "BookingIdempotency": "idempotency_key", "RescheduleIdempotency": "idempotency_key"}
 
     def __init__(self):
-        self.tables = {"Slots": {}, "Idempotency": {}}
+        self.tables = {"Slots": {}, "BookingIdempotency": {}, "RescheduleIdempotency": {}}
         self.lock = threading.Lock()
         self.calls = []
         self.on_slot_read = None       # hook called after a Slots read, outside the lock (tests use a barrier)
@@ -437,7 +437,7 @@ class FakeDynamo:
 
     def idem(self):
         with self.lock:
-            return {k: dict(v) for k, v in self.tables["Idempotency"].items()}
+            return {k: dict(v) for k, v in self.tables["BookingIdempotency"].items()}
 
 
 class FakeEvents:
@@ -772,7 +772,7 @@ def test_mandatory2_crashed_attempt_that_claimed_a_seat_is_resumed_not_double_cl
     seat_claimed=true with an expired lease. The retry takes over, reuses that seat and inserts once."""
     key = "crash-" + uuid.uuid4().hex
     scoped = booking.scoped_key(w_idem.pat, key)
-    w_idem.dynamo.tables["Idempotency"][scoped] = {
+    w_idem.dynamo.tables["BookingIdempotency"][scoped] = {
         "idempotency_key": scoped, "status": "IN_PROGRESS", "request_hash": booking.request_hash(w_idem.slot_id),
         "patient_id": str(w_idem.pat), "slot_id": w_idem.slot_id, "attempt_id": "dead", "seat_claimed": True,
         "lease_expires_at": int(time.time()) - 5, "expires_at": int(time.time()) + 3600}
@@ -790,7 +790,7 @@ def test_mandatory2_crash_after_commit_is_answered_from_the_database(w_idem):
     key = "late-" + uuid.uuid4().hex
     assert post(w_idem.pat, w_idem.slot_id, key)[0] == 201
     scoped = booking.scoped_key(w_idem.pat, key)
-    w_idem.dynamo.tables["Idempotency"][scoped].update(status="IN_PROGRESS", lease_expires_at=int(time.time()) - 1,
+    w_idem.dynamo.tables["BookingIdempotency"][scoped].update(status="IN_PROGRESS", lease_expires_at=int(time.time()) - 1,
                                                   seat_claimed=True)
     status, data, _ = post(w_idem.pat, w_idem.slot_id, key)
     assert status == 201 and len(w_idem.appointments()) == 1 and w_idem.dynamo.slot(w_idem.slot_id)["booked_count"] == 1
@@ -799,7 +799,7 @@ def test_mandatory2_crash_after_commit_is_answered_from_the_database(w_idem):
 def test_mandatory2_in_progress_with_a_live_lease_is_409(w_idem):
     key = "live-" + uuid.uuid4().hex
     scoped = booking.scoped_key(w_idem.pat, key)
-    w_idem.dynamo.tables["Idempotency"][scoped] = {
+    w_idem.dynamo.tables["BookingIdempotency"][scoped] = {
         "idempotency_key": scoped, "status": "IN_PROGRESS", "request_hash": booking.request_hash(w_idem.slot_id),
         "attempt_id": "other", "seat_claimed": False, "lease_expires_at": int(time.time()) + 20,
         "expires_at": int(time.time()) + 3600}
@@ -812,7 +812,7 @@ def test_mandatory2_expired_record_is_treated_as_absent_without_waiting_for_ttl(
     """DynamoDB TTL deletes lazily. A record past expires_at must not block (or replay) a new request."""
     key = "old-" + uuid.uuid4().hex
     scoped = booking.scoped_key(w_idem.pat, key)
-    w_idem.dynamo.tables["Idempotency"][scoped] = {
+    w_idem.dynamo.tables["BookingIdempotency"][scoped] = {
         "idempotency_key": scoped, "status": "COMPLETED", "request_hash": "something-else", "attempt_id": "x",
         "response_status": 201, "response_body": "{}", "expires_at": int(time.time()) - 10}
     status, data, headers = post(w_idem.pat, w_idem.slot_id, key)
@@ -824,7 +824,7 @@ def test_mandatory2_database_backstop_blocks_a_duplicate_even_if_the_idempotency
     idempotency_key in RDS still prevents a second appointment, and the extra seat is given back."""
     key = "backstop-" + uuid.uuid4().hex
     first = post(w_idem.pat, w_idem.slot_id, key)
-    w_idem.dynamo.tables["Idempotency"].clear()
+    w_idem.dynamo.tables["BookingIdempotency"].clear()
     second = post(w_idem.pat, w_idem.slot_id, key)
     assert second[0] == 201 and second[1]["appointment"]["appointmentId"] == first[1]["appointment"]["appointmentId"]
     assert len(w_idem.appointments()) == 1 and w_idem.dynamo.slot(w_idem.slot_id)["booked_count"] == 1
