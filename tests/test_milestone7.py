@@ -49,7 +49,7 @@ def test_waitlists_page_shows_held_seats_with_accept_and_decline(env):
     assert "Seats held for you" in page and "12 min 34 s left" in page
     assert f'action="/patient/offers/{OFFER}/accept"' in page and f'action="/patient/offers/{OFFER}/decline"' in page
     assert 'action="/patient/waitlists/12_2026-12-01_0/leave"' in page and ">2<" in page          # place in line
-    assert "Offer expired" in page and "up to 5 waitlists" in page and "Waitlists &amp; offers" in page
+    assert "Offer expired" in page and "How waitlists work" not in page and "Waitlists &amp; offers" in page
 
 
 def test_waitlists_page_outage_is_friendly(env):

@@ -671,7 +671,7 @@ def waitlists():
                 if offer else None}
     items = [view(e) for e in (data or {}).get("items", [])]
     return render("waitlists", active="waitlists", items=items, recent=[view(e) for e in (data or {}).get("recent", [])],
-                  error=error, max_active=(data or {}).get("maxActive", 5), hold_minutes=(data or {}).get("holdMinutes", 15))
+                  error=error)
 
 
 @bp.post("/waitlists")
