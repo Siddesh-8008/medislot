@@ -424,6 +424,18 @@ def consultation():
     r=api("POST","/doctors/me/consultation-types",json=data)
     report(r,"Consultation type added","Consultation type")
     return redirect("/?m=consultation")
+@app.post("/consultation-types/<int:tid>/update")
+def consultation_update(tid):
+    """Change the fee of a type the doctor already offers (tid = master consultation_type_id). The API updates the same
+    row, so existing slots show the new fee; booked appointments keep the fee saved when they were booked."""
+    try: fee=float(request.form["fee"])
+    except (KeyError,ValueError): fee=-1
+    if not 0<=fee<=99999999.99:      # also refuses "nan" and "inf"; the upper limit is the DECIMAL(10,2) column
+        notify("Enter a valid fee (0 or more).","error")
+        return redirect("/?m=consultation")
+    r=api("PATCH",f"/doctors/me/consultation-types/{tid}",json={"fee":round(fee,2)})
+    report(r,"Fee updated. New bookings use the new fee; appointments already booked keep their old fee.","Fee update")
+    return redirect("/?m=consultation")
 
 @app.post("/photo")
 def photo():
