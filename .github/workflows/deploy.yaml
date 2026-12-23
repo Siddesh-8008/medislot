@@ -144,7 +144,7 @@ jobs:
             cloudformation/iam-stack.yaml \
             "medislot-${ENVIRONMENT}-iam" \
             "Environment=${ENVIRONMENT}" \
-            "GitHubActionsRoleName=MediSlotGitHubActionsRole"
+            "GitHubActionsRoleName=MediSlotGitHubActionsDeploymentPolicy"
 
       - name: Deploy network stack
         shell: bash
