@@ -12,7 +12,7 @@ Parameters:
 
   GitHubActionsRoleName:
     Type: String
-    Default: MediSlotGitHubActionsDeploymentPolicy
+    Default: MediSlot-GitHubActions-DeployRole
 
 Resources:
   MediSlotGitHubActionsDeploymentPolicy:
