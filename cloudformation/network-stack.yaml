@@ -103,6 +103,9 @@ Resources:
       VpcId: !Ref MediSlotVPC
       SecurityGroupIngress:
         - {Description: HTTPS from Lambda, IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId}
+        # Private DNS sends ALL SSM traffic in this VPC through the endpoint, including the dashboard EC2 instance in the
+        # public subnet. Without this rule its SSM agent cannot register and the app cannot read its session secret.
+        - {Description: HTTPS from public subnet (dashboard EC2), IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref PublicSubnetCidr}
       Tags: [{Key: Name, Value: !Sub 'medislot-${Environment}-endpoint-sg'}]
   SSMInterfaceEndpoint:
     Type: AWS::EC2::VPCEndpoint
